@@ -61,12 +61,56 @@ cd infra/phase7
 ```
 
 A run that fails is recorded with result "error" and the runner goes on.
+If this machine loses its network to AWS for about 8 minutes, or the AWS
+session expires, the runner records nothing and stops (exit 2): the first
+campaign attempt lost 20 runs to a laptop that went offline, each one
+reported as "fewer than two InService workers". At the start of every run
+it also terminates any worker that is running outside the Auto Scaling
+group (a contained node whose run stopped early), which would otherwise
+hold the 8-vCPU limit.
+
+The 10-run campaign, resumable:
+
+```
+systemd-inhibit --what=sleep:idle --why=nodetrust-campaign \
+  python3 -u ./evaluate.py run A1 A2 A4 A7 A8 A9 A10 A12 A13 A14 A15 A16 A17 A11 --upto 10 2>&1 | tee -a campaign.log
+```
+
+`--upto 10` runs rounds until every scenario has 10 counted runs, so after
+a stop (aws login, network) the same command carries on where it was.
+
+## Campaign: 10 runs per scenario (Nov 28-29)
+
+140 counted runs, 10 per live scenario, on the rebuilt cluster with the
+fixes from the trial (policy, NACL cleanup, controller, runner). Full table:
+[results.md](results.md); every row is in runs.csv.
+
+- Every run gave the expected result: 140 of 140.
+- Critical attacks (A1, A2, A4, A7, A12, A13, A15, A16, 80 runs): all found
+  and all contained. Detection median 0.9 to 3.7 s, 95th percentile up to
+  about 21 s (the change lands somewhere in the 60 s cycle of a healthy
+  node); A4 126.5 s median and 160.7 s p95 (2-minute grace for missing
+  evidence plus up to one cycle). Cordon 1.2 to 4.8 s after the finding.
+  After the operator's approval: isolated in 0.9 s (p95 at most 1.2 s),
+  Node object deleted in 2.0 to 2.1 s (p95 at most 2.4 s).
+- Score attacks (A8, A9, A10, A11, 40 runs): exact score, tier and drift
+  class every time (90 warning isolated, 72.5 degraded sudden, 80 warning
+  gradual). No node lost; the binary baseline would have lost all 40.
+- A14 (memfd) refused 10 of 10, node healthy. A17 (/dev/shm) refused 10 of
+  10, and the ld.so attempt was measured and scored every time (90 warning);
+  no node lost, the baseline would have lost 10.
+- Nodes lost: ours 80 (exactly the critical runs), the binary baseline 130.
+- The network ACL had no deny entries left at the end: Terminate removed
+  each quarantined node's entries (the trial had filled it after about 18).
+- No stray workers and no network stops in the run that finished; the
+  first attempt (Nov 26) lost 20 runs to this machine going offline, all
+  dropped as runner errors, and its 8 good runs are counted.
 
 ## Trial: 2 runs per scenario (Nov 25-26)
 
 A first pass of every live scenario, 2 runs each (3 for A1, A9 and A14,
 which were also in the first try), 30 counted runs. The full results are in
-[results.md](results.md); the 10-run campaign comes next.
+[trial-results.md](trial-results.md) and trial-runs.csv.
 
 - Every run gave the expected finding (30 of 30). 15 of the 16 critical
   runs were contained; A15 run 2 was not (see below).

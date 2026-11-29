@@ -133,11 +133,30 @@ def log(msg):
     print(f"==> {dt.datetime.now(dt.timezone.utc):%H:%M:%S} {msg}", flush=True)
 
 
-def sh(args, check=True):
-    p = subprocess.run(args, capture_output=True, text=True)
-    if check and p.returncode != 0:
-        raise RuntimeError(f"{' '.join(args[:4])}...: {p.stderr.strip()[-400:]}")
-    return p.stdout
+# Errors of this machine's network, not of the cluster: retried, then reported
+# as NetworkDown so a run is not mistaken for a cluster failure.
+TRANSIENT = ("Could not connect to the endpoint URL", "Connect timeout", "Read timeout",
+             "Connection was closed", "EndpointConnectionError", "Temporary failure in name resolution")
+EXPIRED = ("ExpiredToken", "RequestExpired", "Token has expired", "Error loading SSO Token",
+           "InvalidClientTokenId")
+
+
+class NetworkDown(RuntimeError):
+    """This machine lost its network or its AWS session; the campaign stops."""
+
+
+def sh(args, check=True, tries=6):
+    for i in range(tries):
+        p = subprocess.run(args, capture_output=True, text=True)
+        if p.returncode == 0 or not check:
+            return p.stdout
+        err = p.stderr.strip()
+        if any(x in err for x in EXPIRED):
+            raise NetworkDown(f"the AWS session expired; run aws login and start again ({err[-200:]})")
+        if not any(x in err for x in TRANSIENT):
+            raise RuntimeError(f"{' '.join(args[:4])}...: {err[-400:]}")
+        time.sleep(min(30 * (i + 1), 120))  # 30 s, 60 s, 90 s, 120 s ...: about 8 minutes in all
+    raise NetworkDown(f"no network to AWS from this machine for about 8 minutes ({err[-200:]})")
 
 
 def tf(name):
@@ -182,6 +201,8 @@ def until(fn, minutes, every=5):
     while True:
         try:
             v = fn()
+        except NetworkDown:
+            raise
         except Exception as e:  # a failed read (SSM hiccup) is retried
             v, last = None, e
         if v:
@@ -268,14 +289,35 @@ class Cluster:
 
 # --- one run --------------------------------------------------------------------------------
 
+def strays(c):
+    """Terminates workers that are running but no longer in the Auto Scaling
+    group: a contained node whose run stopped before the runner terminated
+    it. On this account's 8-vCPU limit one stray blocks every replacement."""
+    out = aws("ec2", "describe-instances", "--filters", "Name=tag:Name,Values=nodetrust-worker",
+              "Name=instance-state-name,Values=pending,running,stopping,stopped",
+              "--query", "Reservations[].Instances[].InstanceId", "--output", "json")
+    inservice = set(c.workers())
+    grouped = set(json.loads(aws("autoscaling", "describe-auto-scaling-groups", "--auto-scaling-group-names", c.asg,
+                                 "--query", "AutoScalingGroups[0].Instances[].InstanceId", "--output", "json")) or [])
+    for i in json.loads(out) or []:
+        if i in inservice or i in grouped:
+            continue
+        ok, msg = ssm(c.cpid, f"nodetrust-controller terminate -instance {i} -yes", timeout=120)
+        if not ok:  # never contained (no evidence snapshot): plain terminate
+            aws("ec2", "terminate-instances", "--instance-ids", i)
+            msg = "terminated (not contained, no snapshot)"
+        log(f"stray worker {i} outside the Auto Scaling group: {msg.strip()[-160:]}")
+
+
 def prepare(c, again=False):
     """Two healthy workers; returns (w1, w2). Replaces a worker that is not healthy."""
+    strays(c)
     def two():
         ws = c.workers()
         return ws if len(ws) >= 2 else None
     ws = until(two, 20, 20)
     if not ws:
-        raise RuntimeError("fewer than two InService workers after 20 minutes")
+        raise RuntimeError(f"fewer than two InService workers after 20 minutes (InService: {c.workers()})")
     c.kube("delete deployment nt-eval --ignore-not-found")  # left over from a stopped run
     for w in ws[:2]:
         if not until(lambda: c.healthy(w), 15, 15):
@@ -559,7 +601,10 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("scenarios", nargs="+")
-    r.add_argument("--runs", type=int, default=1)
+    r.add_argument("--runs", type=int, default=1, help="rounds to run")
+    r.add_argument("--upto", type=int, default=0,
+                   help="instead of --runs: go on until every scenario has this many counted runs "
+                        "(error rows do not count), so a stopped campaign resumes where it was")
     sub.add_parser("list")
     sub.add_parser("report")
     sub.add_parser("restep")
@@ -580,12 +625,26 @@ def main():
         if s not in SCENARIOS:
             sys.exit(f"unknown scenario {s} (see: ./evaluate.py list)")
     c = Cluster()
-    for n in range(1, a.runs + 1):
-        for s in a.scenarios:
-            existing = [r for r in csv.DictReader(open(RUNS_CSV))] if os.path.exists(RUNS_CSV) else []
-            k = 1 + sum(1 for r in existing if r["scenario"] == s)
+    def rows():
+        return list(csv.DictReader(open(RUNS_CSV))) if os.path.exists(RUNS_CSV) else []
+    def counted(s):
+        return sum(1 for r in rows() if r["scenario"] == s and r["result"] not in ("error", "inject-failed"))
+    rounds = a.runs if not a.upto else 10 * a.upto  # --upto: bounded so a scenario that always fails ends
+    for n in range(1, rounds + 1):
+        todo = [s for s in a.scenarios if not a.upto or counted(s) < a.upto]
+        if not todo:
+            log(f"every scenario has {a.upto} counted runs")
+            break
+        for s in todo:
+            k = 1 + sum(1 for r in rows() if r["scenario"] == s)
             try:
                 row = run_one(c, s, k)
+            except NetworkDown as e:
+                # not a result: nothing is recorded, and the campaign stops so it
+                # does not turn every remaining run into an error
+                log(f"stopping the campaign: {e}")
+                log(f"start it again with the same command (with --upto it resumes from {s})")
+                sys.exit(2)
             except Exception as e:  # record and go on with the next run
                 row = {f: "" for f in FIELDS}
                 row.update(scenario=s, run=k, started=iso(time.time()), result="error",
