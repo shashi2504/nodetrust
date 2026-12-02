@@ -129,7 +129,7 @@ sed 's/^/    /' "$OUT/check-result.txt"
 for j in verifier controller; do
 	if grep -q "^target $j up" "$OUT/check-result.txt"; then pass "scrape-$j" "up"; else fail "scrape-$j" "$(grep "^target $j" "$OUT/check-result.txt")"; fi
 done
-grep -q "^rules 5 " "$OUT/check-result.txt" && pass "alert-rules" "5 rules loaded" || fail "alert-rules" "$(grep ^rules "$OUT/check-result.txt")"
+grep -q "^rules 6 " "$OUT/check-result.txt" && pass "alert-rules" "6 rules loaded" || fail "alert-rules" "$(grep ^rules "$OUT/check-result.txt")"
 grep -q "^dashboard .*nodetrust" "$OUT/check-result.txt" && pass "dashboard" "provisioned" || fail "dashboard" "$(grep ^dashboard "$OUT/check-result.txt")"
 log "saved $OUT"
 log "dashboard: aws ssm start-session --target $VID --document-name AWS-StartPortForwardingSession --parameters portNumber=3000,localPortNumber=3000"

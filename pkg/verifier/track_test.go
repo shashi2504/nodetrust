@@ -160,6 +160,7 @@ func TestTrackA11At15Seconds(t *testing.T) {
 
 func TestTrackStickyAcrossReboot(t *testing.T) {
 	s := newSim(t)
+	s.step = 20 * time.Second // a reboot takes well under the 2-minute grace (Phase 7 N1)
 	s.ok()
 	s.ok(it("/usr/local/bin/evil", imapolicy.Unknown))
 	s.want(trust.Warning, 90, false)
@@ -240,15 +241,14 @@ func TestTrackOneFailedCycle(t *testing.T) {
 
 func TestTrackEvidenceMissing(t *testing.T) {
 	s := newSim(t)
-	s.ok()
+	s.ok()                   // last valid quote at t+1m
 	s.fail(StateUnreachable) // t+2m
-	s.fail(StateUnreachable) // t+3m: unattested
-	if !s.tr.Unattested || s.tr.Critical {
-		t.Fatalf("unattested=%t critical=%t", s.tr.Unattested, s.tr.Critical)
+	if s.tr.Unattested || s.tr.Critical {
+		t.Fatalf("one failure: unattested=%t critical=%t", s.tr.Unattested, s.tr.Critical)
 	}
-	k := s.fail(StateUnreachable) // t+4m: two minutes after the first failure
-	if !has(k, "critical") {
-		t.Fatalf("events %v", k)
+	k := s.fail(StateUnreachable) // t+3m: unattested, and two minutes since the last valid quote
+	if !s.tr.Unattested || !has(k, "critical") {
+		t.Fatalf("unattested=%t events %v", s.tr.Unattested, k)
 	}
 	if s.tr.Findings[0].Type != trust.CriticalMissing {
 		t.Fatalf("%+v", s.tr.Findings)
@@ -285,4 +285,43 @@ func TestTrackRepeatedCriticalLoggedOnce(t *testing.T) {
 	if k := s.ok(it("/usr/bin/kubelet", imapolicy.Mismatch)); has(k, "critical") {
 		t.Fatalf("logged again: %v", k)
 	}
+}
+
+// Phase 7 S2: the network is cut at t+70s, just after a quote at t+60s. The
+// next challenge is due at t+120s (healthy interval 60 s); each try waits for
+// its 15 s timeout, the retry 2 s later too, then the unattested interval of
+// 15 s: failures at 135, 152, 182, 199, 229 and 246 s. The cut ends at 250 s.
+// Counted from the first failure (135 s) the grace ended at 255 s, after the
+// cut: the live runs were never critical. Counted from the last quote it is.
+func TestTrackNetworkCutCritical(t *testing.T) {
+	s := newSim(t)
+	s.step = time.Second
+	s.n = 59
+	s.ok() // t+60s
+	for _, at := range []int{135, 152, 182, 199, 229, 246} {
+		s.n = at - 1
+		if k := s.fail(StateUnreachable); has(k, "critical") {
+			return
+		}
+	}
+	t.Fatal("never critical during a 3-minute cut")
+}
+
+// Phase 7 N1: a reboot; the last quote just before, the agent down for the
+// boot, two failures, then a quote again 105 s after the last one: no
+// critical finding.
+func TestTrackRebootNotCritical(t *testing.T) {
+	s := newSim(t)
+	s.step = time.Second
+	s.n = 59
+	s.ok() // t+60s
+	for _, at := range []int{120, 122, 140} {
+		s.n = at - 1
+		if k := s.fail(StateUnreachable); has(k, "critical") {
+			t.Fatalf("critical during a reboot at t+%ds", at)
+		}
+	}
+	s.n = 164
+	s.ok() // t+165s: 105 s without a quote
+	s.want(trust.Healthy, 100, false)
 }

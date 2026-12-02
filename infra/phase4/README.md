@@ -320,7 +320,9 @@ Where the code differs from the blueprint text, and why:
   retried at once (2 s later), two failed cycles make the node unattested
   (the controller puts the unattested taint back, as 6.2 step 6 says for a
   reboot), and a node with no valid quote for 2 minutes is critical
-  (evidence-missing). Nothing is lost in the wait: the IMA log only grows
+  (evidence-missing), the 2 minutes counted from the last valid quote
+  (before Phase 7's S2 test they were counted from the first failed cycle,
+  which let a 3-minute network cut pass). Nothing is lost in the wait: the IMA log only grows
   until a reboot, so the next quote still shows everything done while the
   agent was silent, and a reboot is checked in full. A quote that does not
   verify is still critical at once. 12.3's "block one worker for 3 minutes"

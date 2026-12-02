@@ -12,7 +12,8 @@ import (
 // Evidence rules (blueprint 6.3, with one change explained in README 4.4):
 // one failed cycle gets an immediate retry; two failed cycles in a row make
 // the node unattested (the controller puts the unattested taint back); a
-// node with no valid quote for EvidenceGrace is critical (evidence missing).
+// node with no valid quote for EvidenceGrace, counted from its last valid
+// quote, is critical (evidence missing).
 // A quote that does not verify is critical at once.
 const (
 	EvidenceGrace  = 2 * time.Minute
@@ -146,9 +147,21 @@ func (t *Track) Observe(o Observation) []Event {
 			t.Unattested, t.UnattestedReason = true, fmt.Sprintf("no valid quote for %d cycles: %s", t.FailStreak, o.Reason)
 			t.event(o.At, "unattested", t.UnattestedReason)
 		}
-		if t.FailStreak >= FailedToUnatt && o.At.Sub(t.FailingFrom) >= EvidenceGrace {
+		// The grace counts from the last valid quote, as 6.3 and the Phase 4
+		// README say, not from the first failed cycle. Counted from the
+		// failure, a cut network (each try waits for its timeout, and the
+		// first try comes up to one interval after the cut) used up most of
+		// the grace before it started: the Phase 7 safety test S2 cut a
+		// worker for 3 minutes and it was never critical. A reboot stays
+		// under the grace (Phase 7 N1: under 2 minutes without a quote,
+		// interval included).
+		since := t.FailingFrom
+		if t.Seen && !t.LastQuote.IsZero() && t.LastQuote.Before(since) {
+			since = t.LastQuote
+		}
+		if t.FailStreak >= FailedToUnatt && o.At.Sub(since) >= EvidenceGrace {
 			t.critical(o.At, trust.Finding{Type: trust.CriticalMissing,
-				Detail: fmt.Sprintf("no valid quote since %s (%d failed cycles)", t.FailingFrom.Format(time.RFC3339), t.FailStreak)})
+				Detail: fmt.Sprintf("no valid quote since %s (%d failed cycles)", since.Format(time.RFC3339), t.FailStreak)})
 		}
 	case StateBadEvidence:
 		t.critical(o.At, trust.Finding{Type: trust.CriticalEvidence, Detail: o.Reason})

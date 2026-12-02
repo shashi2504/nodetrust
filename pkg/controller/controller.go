@@ -70,6 +70,7 @@ type Kube interface {
 type Config struct {
 	DryRun          bool          // log what would be done, change nothing
 	MaxAge          time.Duration // a NodeTrust update older than this is stale
+	OutageAfter     time.Duration // no update for any node for this long is a verifier outage (less than MaxAge)
 	BreakerNodes    int           // more critical nodes than this in the window holds containment
 	BreakerFraction float64       // or more than this fraction of the workers
 	BreakerWindow   time.Duration
@@ -77,7 +78,16 @@ type Config struct {
 
 // DefaultConfig is blueprint 8.4: more than 2 nodes or 30% of the nodes in
 // 10 minutes opens the circuit breaker.
-var DefaultConfig = Config{MaxAge: 3 * time.Minute, BreakerNodes: 2, BreakerFraction: 0.3, BreakerWindow: 10 * time.Minute}
+//
+// OutageAfter is shorter than MaxAge on purpose. The verifier publishes each
+// healthy node once a minute, so when it stops, the nodes go stale one after
+// another over a minute. Waiting for all of them to pass MaxAge (the first
+// version) left that minute in which the first stale node looked like a node
+// that went silent while the others were fine, and got the unattested taint
+// (found by the Phase 7 safety test S1). The newest update of any node being
+// older than OutageAfter says the same thing before any node is stale.
+var DefaultConfig = Config{MaxAge: 3 * time.Minute, OutageAfter: 90 * time.Second, BreakerNodes: 2, BreakerFraction: 0.3,
+	BreakerWindow: 10 * time.Minute}
 
 // Critical path phases, in order.
 const (
@@ -126,10 +136,12 @@ type Controller struct {
 	Now      func() time.Time
 	Metrics  *metrics.Registry // containment step times (NewMetrics); nil records none
 
-	mu      sync.Mutex
-	recs    map[string]*Record
-	outage  bool
-	breaker bool
+	mu     sync.Mutex
+	recs   map[string]*Record
+	outage bool
+	// outageOver is when the last outage ended (zero: none yet).
+	outageOver time.Time
+	breaker    bool
 }
 
 func (c *Controller) now() time.Time {
@@ -246,15 +258,19 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 	// Verifier outage (8.4): every known node's last update is stale at
 	// once. No new action; containment already under way goes on.
 	known, fresh := 0, 0
+	var newest time.Time
 	for id := range byID {
 		if r := c.recs[id]; r != nil && r.State != nil {
 			known++
 			if now.Sub(r.State.IssuedAt) <= c.Cfg.MaxAge && r.State.State != "outage" {
 				fresh++
 			}
+			if r.State.State != "outage" && r.State.IssuedAt.After(newest) {
+				newest = r.State.IssuedAt
+			}
 		}
 	}
-	outage := known > 0 && fresh == 0
+	outage := known > 0 && (fresh == 0 || (c.Cfg.OutageAfter > 0 && now.Sub(newest) > c.Cfg.OutageAfter))
 	// The circuit breaker's fleet: workers with a fresh signed state. Node
 	// objects of terminated instances stay in the API (kubeadm has no cloud
 	// controller to remove them) and must not dilute the fraction.
@@ -264,9 +280,14 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 		if outage {
 			c.logf("verifier outage: no fresh NodeTrust update for any node; holding all new actions")
 		} else {
+			c.outageOver = now
 			c.logf("verifier outage over")
 		}
 	}
+	// Right after an outage the verifier republishes the nodes one by one:
+	// a node not yet republished is not silent, so for OutageAfter a stale
+	// state alone still causes no action. A fresh critical state does.
+	recovering := !c.outageOver.IsZero() && now.Sub(c.outageOver) < c.Cfg.OutageAfter
 
 	ids := map[string]bool{}
 	for id := range byID {
@@ -295,7 +316,7 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 		case r.Phase == PhaseGone:
 		case r.Phase != "" || (spec.Critical && !outage):
 			err = c.critical(ctx, id, r, n, hasNode, spec, attested)
-		case outage || !hasNode:
+		case outage || !hasNode || (recovering && stale):
 		default:
 			err = c.apply(ctx, id, r, n, spec)
 		}

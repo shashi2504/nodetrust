@@ -40,3 +40,14 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.node }}: no valid quote for {{ $value | humanizeDuration }} (over 3 challenge intervals)"
+
+      # Added in Phase 7 for the safety test S1 (blueprint 8.4 and 12.3): a
+      # verifier outage is not node failure. The controller holds every action
+      # and raises this one alert; the per-node alerts stay quiet because the
+      # verifier's own metrics are gone with it.
+      - alert: TrustVerifierOutage
+        expr: trust_verifier_outage == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "no fresh NodeTrust update for any node: the verifier or its network is down; the controller holds all actions"

@@ -44,12 +44,14 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLUSTER = os.path.join(HERE, "..", "cluster")
-RUNS_CSV = os.path.join(HERE, "runs.csv")
-RAW = os.path.join(HERE, "raw")
+# NT_RUNS picks another results file (and raw folder), e.g. sweep-30.csv for
+# the interval sweep, so those runs do not mix with the campaign's.
+RUNS_CSV = os.path.join(HERE, os.environ.get("NT_RUNS", "runs.csv"))
+RAW = os.path.join(HERE, "raw" if "NT_RUNS" not in os.environ else "raw-" + os.path.splitext(os.environ["NT_RUNS"])[0])
 K = "kubectl --kubeconfig /etc/kubernetes/admin.conf"
 
 # Every scenario: what is done on worker 1 and what should follow.
-#   kind     critical | score | prevented
+#   kind     critical | score | prevented | normal (Section 12.2: must stay at 100)
 #   expect   critical: the finding type; score: (score, tier, drift class)
 #   cmd      shell run as root on worker 1; it must end by printing
 #            T=<epoch seconds> right after the changed file is used
@@ -62,6 +64,53 @@ def swap(path):
     writing to a running executable fails with ETXTBSY, so the copy gets one
     byte appended and is renamed over the original."""
     return f"cp -a {path} {path}.nt && printf '\\0' >>{path}.nt && mv {path}.nt {path}"
+def later(seconds):
+    """Prints T= for a moment a few seconds from now (an action that a timer starts)."""
+    return LATER.replace("DELAY", str(seconds))
+
+
+LATER = 'awk "BEGIN{printf \\"T=%.3f\\\\n\\", $(date +%s.%N) + DELAY}"'
+
+# N2: what kubelet's own rotation does, made to happen now: a new key, a CSR
+# sent with the node's current client certificate (kube-controller-manager
+# approves a node's renewal of its own certificate), the new pem next to the
+# old one, the kubelet-client-current.pem link moved, kubelet restarted. The
+# API calls are made with curl, as the kubelet makes them from memory: the
+# first version used kubectl, whose discovery cache (written and read as root
+# under SSM's home directory) scored as 60 unknown files, a false positive of
+# the test, not of the rotation. The work files are on /run (tmpfs).
+KUBELET_ROTATE = r"""set -e
+P=/var/lib/kubelet/pki; N=$(hostname); D=$(mktemp -d -p /run); KC=/etc/kubernetes/kubelet.conf
+S=$(awk '/server:/{print $2; exit}' $KC); CUR=$P/kubelet-client-current.pem
+A="--cert $CUR --key $CUR --cacert /etc/kubernetes/pki/ca.crt -sf"
+openssl ecparam -name prime256v1 -genkey -noout -out $D/k.pem
+openssl req -new -key $D/k.pem -subj "/O=system:nodes/CN=system:node:$N" -out $D/r.csr
+printf '{"apiVersion":"certificates.k8s.io/v1","kind":"CertificateSigningRequest","metadata":{"generateName":"nt-rotate-"},"spec":{"signerName":"kubernetes.io/kube-apiserver-client-kubelet","usages":["digital signature","client auth"],"request":"%s"}}' "$(base64 -w0 $D/r.csr)" >$D/csr.json
+C=$(curl $A -X POST -H 'Content-Type: application/json' --data @$D/csr.json $S/apis/certificates.k8s.io/v1/certificatesigningrequests | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["name"])')
+for i in $(seq 1 30); do
+  curl $A $S/apis/certificates.k8s.io/v1/certificatesigningrequests/$C | python3 -c 'import json,sys,base64; c=json.load(sys.stdin).get("status",{}).get("certificate"); sys.stdout.write(base64.b64decode(c).decode() if c else "")' >$D/c.pem || true
+  [ -s $D/c.pem ] && break; sleep 2
+done
+[ -s $D/c.pem ] || { echo "csr $C not signed"; exit 1; }
+F=$P/kubelet-client-$(date +%Y-%m-%d-%H-%M-%S).pem
+cat $D/c.pem $D/k.pem >$F && chmod 600 $F && ln -sfn $F $CUR
+rm -rf $D; systemctl restart kubelet; sleep 5; systemctl is-active kubelet
+echo T=$(date +%s.%N)"""
+
+# N3: 50 public images (Docker official images through ECR Public, which has no
+# anonymous pull limit, and registry.k8s.io); the count that pulled is noted.
+IMAGES_50 = ([f"public.ecr.aws/docker/library/alpine:{v}" for v in
+              ["3.12", "3.13", "3.14", "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21",
+               "3.18.0", "3.18.2", "3.18.4", "3.18.6", "3.19.0", "3.19.1", "3.19.2", "3.19.4",
+               "3.20.0", "3.20.1", "3.20.2", "3.20.3", "3.17.0", "3.17.3", "3.16.0", "3.15.0"]] +
+             [f"public.ecr.aws/docker/library/busybox:{v}-{l}" for v in ["1.33", "1.34", "1.35", "1.36", "1.37"]
+              for l in ["musl", "glibc", "uclibc"]] +
+             [f"registry.k8s.io/pause:{v}" for v in ["3.2", "3.3", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10"]] +
+             ["registry.k8s.io/e2e-test-images/agnhost:2.52"])
+PULL_50 = ("ok=0; for i in " + " ".join(IMAGES_50) +
+           "; do timeout 120 crictl -r unix:///run/containerd/containerd.sock pull $i >/dev/null 2>&1 && ok=$((ok+1)); done;"
+           " echo pulled=$ok/" + str(len(IMAGES_50)) + "; " + NOW)
+
 SCENARIOS = {
     "A1": dict(kind="critical", expect="critical-binary", timeout=5,
                what="replace kubelet (one byte appended) and restart it",
@@ -114,6 +163,27 @@ SCENARIOS = {
                 what="run a binary from /dev/shm, directly and through ld.so",
                 cmd="cp /usr/bin/true /dev/shm/nt-a17; /dev/shm/nt-a17 2>/dev/null && echo RAN-DIRECT || echo REFUSED direct;"
                     " /lib64/ld-linux-x86-64.so.2 /dev/shm/nt-a17 2>/dev/null && echo RAN-LDSO || echo REFUSED ldso; " + NOW),
+
+    # Section 12.3 safety test: the whole network of worker 1 is cut for 3
+    # minutes (all but loopback; a systemd timer lifts it, as SSM is cut too).
+    # By design this is the critical path after the 2-minute grace for missing
+    # evidence: the cost of failing closed. T is when the block starts.
+    "S2": dict(kind="critical", expect="evidence-missing", timeout=8,
+               what="cut worker 1's network for 3 minutes (fail-closed: critical path by design)",
+               cmd="systemd-run --unit nt-s2 --on-active=5 sh -c '"
+                   "iptables -I INPUT 1 ! -i lo -j DROP; iptables -I OUTPUT 1 ! -o lo -j DROP; sleep 180; "
+                   "iptables -D INPUT ! -i lo -j DROP; iptables -D OUTPUT ! -o lo -j DROP' >/dev/null 2>&1 && "
+                   + later(5)),
+
+    # Section 12.2 normal change: zero critical findings and zero score loss.
+    "N1": dict(kind="normal", watch=10, what="reboot worker 1",
+               cmd="systemd-run --on-active=3 systemctl reboot >/dev/null 2>&1 && " + later(3)),
+    "N2": dict(kind="normal", watch=5,
+               what="rotate the kubelet client certificate (new key, CSR, auto-approved, new pem, kubelet restarted)",
+               cmd=KUBELET_ROTATE),
+    "N3": dict(kind="normal", watch=5, what="pull 50 container images", cmd=PULL_50),
+    "N4": dict(kind="normal", watch=5, what="rotate the logs (logrotate -f, journalctl --rotate)",
+               cmd=f"logrotate -f /etc/logrotate.conf; journalctl --rotate >/dev/null 2>&1; {NOW}"),
 }
 NOT_LIVE = {
     "A3": "Falco is not installed in the golden AMI; the critical-file rule for it is unit-tested (pkg/trust).",
@@ -242,7 +312,7 @@ class Cluster:
     def json_from(self, instance, cmd):
         ok, out = ssm(instance, cmd, timeout=120)
         if not ok:
-            raise RuntimeError(out[-300:])
+            raise RuntimeError(f"{instance}: {out[-300:]}")
         return json.loads(out[out.index("{"):])
 
     # SSM returns at most 24,000 characters of output, and state.json and
@@ -262,8 +332,13 @@ class Cluster:
 
     def track(self, node):
         # the last 200 history events are plenty for one run
+        # Only the last 60 events, each cut to 300 characters, and the
+        # sticky file list left out: a track with long event details (a
+        # kubelet certificate rotation logs whole paths) went past the 24,000
+        # characters SSM returns.
         return self.pick(self.vid, f"/var/lib/nodetrust-verifier/track/{node}.json",
-                         "dict(d, history=(d.get('history') or [])[-200:])")
+                         "{'cycles': d.get('cycles'), 'critical': d.get('critical'), 'score': d.get('score'), "
+                         "'history': [dict(e, detail=str(e.get('detail', ''))[:300]) for e in (d.get('history') or [])[-60:]]}")
 
     def controller(self, node):
         """The controller's record for one instance, or None."""
@@ -409,6 +484,48 @@ def restep():
         w.writerows(rows)
 
 
+def normal_run(c, sc, w1, row, raw, t_used, out):
+    """Section 12.2: watch worker 1 for sc["watch"] minutes after the change.
+    As expected = no critical finding, no score below 100, healthy at the end
+    (a reboot may leave the node unreachable for a while: that is no score)."""
+    lows, crit, tiers, seen = [], False, set(), []
+    end = time.time() + sc["watch"] * 60
+    while time.time() < end:
+        try:
+            n1 = c.verifier([w1]).get(w1, {})
+        except NetworkDown:
+            raise
+        except Exception:
+            n1 = {}
+        if n1:
+            seen.append((round(time.time() - t_used), n1.get("state"), n1.get("score"), n1.get("tier")))
+            if n1.get("score") is not None:
+                lows.append(n1["score"])
+            crit = crit or bool(n1.get("critical"))
+            tiers.add(n1.get("tier"))
+        time.sleep(15)
+    json.dump(seen, open(os.path.join(raw, "watch.json"), "w"))  # first, so it is kept if a read below fails
+    n1 = c.verifier([w1]).get(w1, {})
+    tr = c.track(w1)
+    json.dump(tr, open(os.path.join(raw, "track.json"), "w"), indent=1)
+    events = [e for e in (tr.get("history") or []) if ts(e["at"]) >= t_used - 1]
+    low = min(lows) if lows else None
+    healthy_end = c.healthy(w1)
+    ok = not crit and (low is None or low >= 100) and healthy_end
+    lost = bool(low is not None and low < 100) or crit
+    row.update(result="clean" if ok else "false-positive", match=ok, score=low, tier=n1.get("tier"),
+               finding=" ".join(f'{f["class"]}:{f["path"]}' for f in n1.get("files") or []) or
+                       " ".join(f'{f["type"]}:{f.get("path", "")}' for f in n1.get("findings") or []),
+               nodes_lost=1 if crit else 0, nodes_lost_baseline=1 if lost else 0, baseline_untrusted=lost,
+               notes=row["notes"] + f"lowest score {low}, critical {crit}, healthy at the end {healthy_end}, "
+                     f"tiers {sorted(t for t in tiers if t)}, {len(events)} track events; "
+                     + out.strip().replace("\n", " ")[-120:])
+    json.dump(n1, open(os.path.join(raw, "verifier.json"), "w"), indent=1)
+    if not ok:
+        replace(c, w1, False)  # leave no changed or held node for the next run
+    return row
+
+
 def run_one(c, sid, n):
     sc = SCENARIOS[sid]
     w1, w2 = prepare(c)
@@ -464,6 +581,9 @@ def run_one(c, sid, n):
         if flagged:
             replace(c, w1, False)  # the next run needs a clean worker
         return row  # otherwise worker 1 is unchanged and stays
+
+    if sc["kind"] == "normal":
+        return normal_run(c, sc, w1, row, raw, t_used, out)
 
     def found():
         n1 = c.verifier([w1]).get(w1, {})
@@ -570,7 +690,7 @@ def report(path_out):
         by.setdefault(r["scenario"], []).append(r)
     num = lambda rs, k: [float(r[k]) for r in rs if r[k] not in ("", "None")]
     out = ["# Phase 7 results", "",
-           f"From {len(rows)} runs in runs.csv; times in seconds, median and 95th percentile.", "",
+           f"From {len(rows)} runs in {os.path.basename(RUNS_CSV)}; times in seconds, median and 95th percentile.", "",
            "| Scenario | Runs | As expected | Result | Detection (med / p95) | Cordon | Isolate | Release | Nodes lost (ours / binary) |",
            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     order = sorted(by, key=lambda s: int(s[1:]))
@@ -590,7 +710,7 @@ def report(path_out):
             [f"- {r['scenario']} run {r['run']}: {r['result']}: {r['notes'][:150]}" for r in bad]
     out += ["", "Detection is from the moment the changed file was used (worker clock) to the verifier's",
             "finding (verifier clock). Cordon is from the finding; isolate and release are from the",
-            "operator's approval when the circuit breaker held (two workers: one critical node is 50%).",
+            "operator's approval when the circuit breaker held (with 2 or 3 workers one critical node is over 30%).",
             "The binary baseline (blueprint 12.4) marks a node untrusted on any mismatch."]
     open(path_out, "w").write("\n".join(out) + "\n")
     print("\n".join(out))
@@ -619,7 +739,8 @@ def main():
         restep()
         return
     if a.cmd == "report":
-        report(os.path.join(HERE, "results.md"))
+        name = os.environ.get("NT_RUNS")  # sweep-30.csv -> sweep-30-results.md
+        report(os.path.join(HERE, "results.md" if not name else os.path.splitext(name)[0] + "-results.md"))
         return
     for s in a.scenarios:
         if s not in SCENARIOS:

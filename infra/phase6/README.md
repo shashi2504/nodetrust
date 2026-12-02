@@ -2,7 +2,8 @@
 
 Metrics from the verifier and the trust controller, scraped by Prometheus
 on the verifier host, five alert rules, and one Grafana dashboard
-(blueprint Section 9). Code: `pkg/metrics` (a small Prometheus text-format
+(blueprint Section 9). A sixth rule, TrustVerifierOutage, was added in
+Phase 7 for the verifier-outage safety test (infra/phase7, S1). Code: `pkg/metrics` (a small Prometheus text-format
 exporter, standard library only), `pkg/verifier/metrics.go`,
 `pkg/controller/metrics.go`.
 

@@ -1,0 +1,11 @@
+scenario,run,worker,started,t_used,kind,expected,result,match,finding,score,tier,drift,detect_s,contained,held,cordon_s,isolate_s,snapshot_s,replace_s,release_s,pods_moved_s,baseline_untrusted,nodes_lost,nodes_lost_baseline,notes
+A4,1,i-003b0bc95e1b3615e,2026-12-02T10:39:39Z,2026-12-02T10:39:47Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,72.3,True,True,5.5,1.0,1.6,2.2,2.2,,True,1,1,
+A4,2,i-0f9197c6d21654cef,2026-12-02T10:42:41Z,2026-12-02T10:42:59Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,109.5,True,True,1.5,0.9,1.5,2.1,2.1,,True,1,1,
+A4,3,i-02e88cb8f8d656d4f,2026-12-02T10:47:02Z,2026-12-02T10:47:10Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,108.4,True,True,6.5,1.0,1.6,2.1,2.1,,True,1,1,
+A4,4,i-0f6f7fbcadb4715ad,2026-12-02T10:50:46Z,2026-12-02T10:51:03Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,111.0,True,True,5.5,0.9,1.5,1.9,1.9,,True,1,1,
+A4,5,i-0bbea466c7208811e,2026-12-02T10:54:47Z,2026-12-02T10:54:55Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,129.2,True,True,5.5,0.9,1.5,1.9,1.9,,True,1,1,
+A4,6,i-0223d386ddd26a8e6,2026-12-02T10:58:55Z,2026-12-02T10:59:04Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,90.3,True,True,5.5,0.9,1.5,2.1,2.1,,True,1,1,
+A4,7,i-056abfe9db712a1be,2026-12-02T11:02:10Z,2026-12-02T11:02:18Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,126.5,True,True,5.5,0.9,1.5,2.0,2.0,,True,1,1,
+A4,8,i-0927abfc4fa3c4d2f,2026-12-02T11:06:10Z,2026-12-02T11:06:19Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,126.9,True,True,4.5,0.9,1.5,2.0,2.1,,True,1,1,
+A4,9,i-0d7039c4c25121a68,2026-12-02T11:10:03Z,2026-12-02T11:10:13Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,126.4,True,True,5.5,0.9,1.5,1.9,2.0,,True,1,1,
+A4,10,i-03c9d9c2dd066c768,2026-12-02T11:16:00Z,2026-12-02T11:16:08Z,critical,"""evidence-missing""",critical,True,evidence-missing:,100,healthy,,131.9,True,True,5.5,0.9,1.5,2.0,2.0,,True,1,1,

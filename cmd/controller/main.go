@@ -37,6 +37,7 @@ type Config struct {
 	DryRun          bool    `json:"dry_run"`
 	Interval        string  `json:"interval"`         // default 5s
 	MaxAge          string  `json:"max_age"`          // default 3m
+	OutageAfter     string  `json:"outage_after"`     // default 90s
 	BreakerNodes    int     `json:"breaker_nodes"`    // default 2
 	BreakerFraction float64 `json:"breaker_fraction"` // default 0.3
 	BreakerWindow   string  `json:"breaker_window"`   // default 10m
@@ -108,6 +109,12 @@ func loadConfig(path string) (*Config, *controller.Config, error) {
 	}
 	if cc.MaxAge, err = duration(cfg.MaxAge, cc.MaxAge); err != nil {
 		return nil, nil, err
+	}
+	if cc.OutageAfter, err = duration(cfg.OutageAfter, cc.OutageAfter); err != nil {
+		return nil, nil, err
+	}
+	if cc.OutageAfter >= cc.MaxAge {
+		return nil, nil, fmt.Errorf("config: outage_after %s must be less than max_age %s", cc.OutageAfter, cc.MaxAge)
 	}
 	if cc.BreakerWindow, err = duration(cfg.BreakerWindow, cc.BreakerWindow); err != nil {
 		return nil, nil, err

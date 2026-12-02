@@ -72,7 +72,7 @@ S=/root/nt-controller-install
 E=/etc/nodetrust/controller
 run_ssm_json "$REGION" "$CPID" "set -e
 rm -rf $S; install -d -m 0700 $S
-curl -fsS --max-time 120 -o $S/b.tgz '$URL'
+curl -fsS --retry 3 --retry-delay 5 --retry-all-errors --max-time 120 -o $S/b.tgz '$URL' || { echo 'bundle download failed:'; curl -sS --max-time 30 '$URL' | head -c 400; echo; exit 1; }
 echo '$BSHA  $S/b.tgz' | sha256sum -c --quiet -
 tar -xzf $S/b.tgz -C $S
 systemctl stop nodetrust-controller 2>/dev/null || true

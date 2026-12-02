@@ -79,6 +79,216 @@ systemd-inhibit --what=sleep:idle --why=nodetrust-campaign \
 `--upto 10` runs rounds until every scenario has 10 counted runs, so after
 a stop (aws login, network) the same command carries on where it was.
 
+## Steps 7.2 and 7.3: safety tests, normal change, overhead
+
+Blueprint 12.2, 12.3 and 12.5 beyond the attacks. Two tools:
+
+- `evaluate.py` has the runs that share the attack runner's logic. S2 cuts
+  worker 1's whole network for 3 minutes (a systemd timer lifts it, as SSM is
+  cut too); by design that is the critical path once the 2-minute grace for
+  missing evidence is over, the cost of failing closed. N1 to N4 are the
+  normal changes: reboot, kubelet client certificate rotation (new key, CSR
+  signed with the node's own credentials and approved by
+  kube-controller-manager, new pem, kubelet restarted, as kubelet's own
+  rotation does), pulling 50 images (ECR Public and registry.k8s.io), and log
+  rotation. A normal run is as expected when the node has no critical
+  finding, never drops below 100, and is healthy at the end.
+- `safety.py` has the rest:
+  - S1 `outage`: the verifier is stopped for 5 minutes. Expected: the
+    controller reports an outage (after its 3-minute staleness limit), no
+    Node object changes (no taint, no cordon), no containment record, the one
+    alert TrustVerifierOutage (a sixth rule, added to Phase 6 for this), and
+    everything back to healthy once the verifier is started again.
+  - S3 `breaker`: the kubelet is replaced on 3 workers at once. Expected:
+    all three critical, the circuit breaker open, all three cordoned and
+    tainted critical:NoExecute, held (never approved), and nothing changed in
+    AWS (groups, ACL entries, Auto Scaling membership), alert
+    TrustCircuitBreakerOpen. Needs `worker_count = 3` (the vCPU quota is now
+    16). The three nodes are then replaced through the group.
+  - S4 `conns`: during A1, worker 1 keeps a connection to the internet
+    (HTTP keep-alive to www.google.com through the NAT gateway) and one to a
+    pod on worker 2, and the control plane keeps an idle TCP connection to
+    worker 1's kubelet port (the cluster has no SSH; this is the long-lived
+    management connection it has). After the quarantine the worker cannot be
+    reached by SSM, so its probe also writes to the serial console, read with
+    get-console-output; the peer pod logs what it receives. This is the run
+    without the peer-side deny DaemonSet, which is future work.
+  - `overhead`: agent CPU and memory (systemd accounting), bytes per cycle
+    (iptables counters on the agent's port), verifier CPU per node, and pod
+    start latency (10 pause pods) with everything running and with the
+    verifier stopped (the outage guard holds every action meanwhile).
+  - `soak`: hours of normal load (6 busybox pods doing disk, CPU, DNS and API
+    work); every score change on a clean node is a false positive, reported
+    per node per day.
+  - `report` writes safety-results.md.
+
+### Results (Nov 29 - Dec 2)
+
+- S1 verifier outage, 3 runs (after the fix below): as expected every time.
+  The controller declared the outage 87 s after the stop (outage_after is
+  90 s), no Node object changed, no containment, TrustVerifierOutage the
+  only alert, all healthy 23-35 s after the restart.
+- S3 three nodes critical at once, 3 runs: as expected every time. All
+  three critical within 26 s, the breaker open, all held, cordoned and
+  tainted critical:NoExecute, nothing changed in AWS,
+  TrustCircuitBreakerOpen fired.
+- S4 connections during A1's quarantine, 3 runs: all three cut every time.
+  The internet connection (through the NAT gateway) last worked 6-8 s
+  after the isolation and was down by 17-19 s (the ACL entry takes a few
+  seconds); the peer pod on another worker last heard from worker 1 0.2-2.3
+  s before the isolation finished; the idle session from the control plane
+  was dead. One kind was not tried: a direct host-to-host TCP connection
+  between workers on a port their security group allows.
+- S2 network cut, 10 runs: critical (evidence-missing) every time and
+  contained. From the cut to the cordon: 141 s median (135-165 s). The
+  runner's numbers split this as 122.7 s to the finding and 17.9 s to the
+  cordon, but the 17.9 s is how the finding is time-stamped, not the
+  controller (see "What the logs showed"): the cordon comes 3.4 s after the
+  verifier publishes the finding, as in the attack runs.
+- N1 reboot, N2 kubelet certificate rotation, N3 50 image pulls, N4 log
+  rotation, 10 runs each: clean every time (no critical finding, the score
+  never below 100, healthy at the end). Results: normal-results.md.
+
+- Interval sweep (A9 and A1, 10 runs each at 30 s and 120 s; 60 s is the
+  campaign): detection hardly depends on the interval. A1 median 3.5 s
+  (30 s), 3.3 s (60 s), 2.8 s (120 s); p95 about 16-21 s at every
+  interval. The reason is the hint channel: the verifier long-polls each
+  agent, which answers as soon as the IMA log grows, so a used file is
+  challenged within seconds whatever the interval. A9 at 120 s is the
+  exception (median 19.5 s against 1.6 s at 30 s and 2.0 s at 60 s): 7 of
+  its 10 runs hit a node that had joined under a minute before and was
+  still in its first file sweep (see "What the logs showed"). The interval
+  mostly sets the overhead and the worst case when hints fail.
+- Overhead, first measurement (overhead-first.csv): agent CPU 1.0 % of one
+  vCPU at 60 s (1.3 % at 30 s, 0.5 % at 120 s), verifier CPU 0.1-0.2 % per
+  node, 137-188 kB per cycle, pod start latency the same with the verifier
+  running or stopped (5.4-5.6 s for 10 pods). Two flaws, so it is measured
+  again: the agent's memory (about 1 GiB) was the cgroup's, which counts
+  the page cache of every file the sweep reads, not the process; and it ran
+  right after the sweep runs had replaced the workers, when new nodes are
+  challenged at a quarter of the interval. The cycles counted include the
+  hinted ones: about 5 per minute per node at 60 s, not 1.
+- Overhead, re-run (Dec 1, after an 11-minute settle, memory as the
+  process RSS): agent CPU 2.5 % of one vCPU at 60 s (3.1 % at 30 s, 1.6 % at
+  120 s), agent RSS about 21 MiB at every interval, 134-138 kB per cycle,
+  6.8 challenges per minute per node at 60 s (8.1 at 30 s, 4.4 at 120 s;
+  the hints add a challenge whenever the IMA log grows), verifier CPU 0.21 %
+  per node at 60 s (0.26 % at 30 s, 0.15 % at 120 s), pod start of 10 pods
+  5.4-5.8 s with the verifier running and 5.5-5.7 s with it stopped. The
+  agent CPU is higher than in the first run, which was on fresh nodes and
+  over a different window; the re-run is the number reported.
+- Soak, 24 h (Dec 1-2): 3 workers, 6 load pods (disk, CPU, DNS and API
+  traffic), the verifier at 60 s. No score drop and no critical finding on
+  any node: 0.00 false positives per node per day. The runner on the laptop
+  could not read the verifier for about 1 h 50 min in all (expired aws login
+  sessions and one network drop); nothing on the cluster stops in that
+  time, and a drop would still show afterwards because mismatched files stay
+  until the node is replaced (a critical finding would have replaced the
+  node, and the same three instances were still there after the soak).
+- A4 rerun with the fixed evidence rule (a4-v2.csv, Dec 2): 10 of 10
+  critical and contained. Detection 118.7 s median (72-132 s, p95 130.7),
+  against 126.5 s in the campaign with the old rule; it can now come under
+  2 minutes after the stop, because the grace counts from the last valid
+  quote, which came before the stop. Cordon 5.5 s, isolate 0.9 s, Node
+  deleted 2.0 s after approval.
+
+### What the safety tests found
+
+- S1 run 1 (Nov 29): the controller declared the outage only when every
+  node's last update was older than max_age (3 minutes). The verifier
+  publishes each healthy node once a minute, so the nodes went stale one
+  after another, and in between the first stale node looked like a node
+  that went silent while the others were fine: it got the unattested taint
+  until the outage was declared 199 s after the stop (removed again
+  afterwards). Fixed in pkg/controller: an outage is also declared when the
+  newest update of any node is older than outage_after (90 s, less than
+  max_age), which comes before any node is stale, and for outage_after
+  after an outage a stale state alone causes no action while the verifier
+  republishes the nodes one by one. Unit test TestOutageNodesStaleOneByOne;
+  run 1 stays in safety.csv as the run that found it.
+
+- S2, first two runs (Nov 29): a worker cut off for 3 minutes was never
+  critical. The 2-minute grace for missing evidence was counted from the
+  first failed challenge, not from the last valid quote as 6.3 and the
+  Phase 4 README say. With a cut network the first challenge comes up to one
+  interval after the cut and each try waits for its timeout, so the grace
+  ran past the end of the cut (a stopped agent, A4, refuses at once, which
+  is why A4 was found). Fixed in pkg/verifier (track.go): the grace counts
+  from the last valid quote. Unit tests replay the S2 timing (critical
+  before the cut ends; the old rule fails the test) and a reboot (N1: about
+  45 s of boot, under 2 minutes without a quote, interval included; not
+  critical). The campaign's A4 times (126 s median) were measured with the
+  old rule; with the new one A4 is found up to one interval earlier. The
+  two S2 runs were taken out of normal.csv.
+- N2, first runs: the runner's read of the node's track went past the SSM
+  output limit after a kubelet certificate rotation (long event details),
+  so those runs ended in an error; the read is now cut down. The first N2
+  run that finished then scored 70 (degraded): about 60 unknown files, all
+  under /var/snap/amazon-ssm-agent/.../.kube/cache, the discovery cache of
+  the kubectl the test itself ran as root through SSM. A false positive of
+  the test, not of the rotation; N2 now makes the API calls with curl, as
+  the kubelet does from memory, and the row was taken out. It does show a
+  real source of false positives: an operator running kubectl as root on
+  a worker leaves a cache that is read as root and counts as unknown files.
+- S2 after the fix: critical (evidence-missing) 122 s after the cut, and
+  contained.
+
+### What the logs showed (Dec 2)
+
+Before the cluster was destroyed, collect.py copied the controller and
+verifier journals around every S2 run and every A9 run of the 120 s sweep
+(journals/, not pushed: instance IDs and private IPs). With the track and
+controller records in raw-normal/ and raw-sweep-120/:
+
+- S2 cordon 17.9 s: the controller is not slow. When the grace runs out
+  during a cycle, the verifier records the finding at the time of that
+  cycle's first failed attempt, then retries the challenge once (10 s
+  timeout and a 2 s pause) and publishes only when the retry has failed,
+  about 17 s later. Run 1: track `critical 18:54:10`, verifier journal
+  `18:54:27`, controller cordon `18:54:30.45`. The runner measures the
+  cordon from the first time. Runs 4 and 6 (3.4 s) had the finding
+  published without that wait. A small fix for later: no retry once the
+  grace is already over, or stamp the finding when it is published.
+- A9 19.5 s at 120 s: the 7 slow runs (18-21.5 s) were all on a node that
+  had joined 39-55 s before and whose first file sweep was not finished
+  (`sweep ... (partial)` in the journal). Until a full sweep is done, every
+  cycle runs one with a 20 s budget, so a hinted challenge waits for the
+  running cycle and then for its own sweep. Two of the three fast runs
+  (0.6-1.5 s) were on settled nodes; run 6, also on a new node, was fast,
+  most likely because the use landed just before a quote. At 30 s and 60 s
+  new nodes are challenged every 7.5 or 15 s, so their sweep usually ends
+  before the attack. This is the most likely reading of the logs, not a
+  proven cause. A possible fix for later: let a hinted challenge skip the
+  pending full sweep, so the sweep does not hold back the finding.
+
+### Run
+
+Cluster up as for the campaign, with `worker_count = 3` in
+infra/cluster/terraform.tfvars, the verifier, the live controller and the
+monitoring (Phase 6, for the alerts). Then:
+
+```
+./safety.py outage --runs 3
+./safety.py breaker --runs 3
+./safety.py conns --runs 3
+NT_RUNS=normal.csv ./evaluate.py run S2 N1 N2 N3 N4 --upto 10
+./safety.py overhead --minutes 15                 # at the default 60 s interval
+INTERVAL=30 ../phase4/deploy-verifier.sh          # then, for the sweep:
+NT_RUNS=sweep-30.csv ./evaluate.py run A9 A1 --upto 10 && ./safety.py overhead --minutes 15
+INTERVAL=120 ../phase4/deploy-verifier.sh
+NT_RUNS=sweep-120.csv ./evaluate.py run A9 A1 --upto 10 && ./safety.py overhead --minutes 15
+INTERVAL=60 ../phase4/deploy-verifier.sh
+./safety.py soak --hours 24
+./safety.py report
+NT_RUNS=a4-v2.csv ./evaluate.py run A4 --upto 10   # A4 under the fixed evidence rule
+NT_RUNS=a4-v2.csv ./evaluate.py report
+./collect.py                                       # journals for S2 and A9 at 120 s, before destroy
+```
+
+The 60 s point of the sweep is the campaign itself. The rolling replacement
+onto a new AMI (N5, blueprint 12.2) needs a second golden AMI with its own
+signed manifest and boot policy; it was not run and is left as future work.
+
 ## Campaign: 10 runs per scenario (Nov 28-29)
 
 140 counted runs, 10 per live scenario, on the rebuilt cluster with the

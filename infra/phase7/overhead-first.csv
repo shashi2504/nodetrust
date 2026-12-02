@@ -1,0 +1,4 @@
+started,interval_s,minutes,agent_cpu_pct,agent_mem_mib,bytes_per_cycle,cycles_per_node,verifier_cpu_pct_per_node,verifier_mem_mib,pod_start_on_s,pod_start_verifier_off_s,notes
+2026-11-30T03:47:10Z,60,15,1.029,998.4,142389,79,0.188,62.2,5.6,5.4,"CPU % of one vCPU; bytes both ways on port 9443; pod start = 10 pause pods to Running, median of 3"
+2026-11-30T04:48:20Z,30,15,1.258,998.2,136838,97.5,0.219,60.6,5.6,5.6,"CPU % of one vCPU; bytes both ways on port 9443; pod start = 10 pause pods to Running, median of 3"
+2026-11-30T05:57:38Z,120,15,0.529,998.8,188491,28.5,0.084,52.9,5.5,5.6,"CPU % of one vCPU; bytes both ways on port 9443; pod start = 10 pause pods to Running, median of 3"

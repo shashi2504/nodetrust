@@ -233,10 +233,15 @@ func TestOutageHoldsActions(t *testing.T) {
 	if !e.c.outage {
 		t.Fatal("outage not seen")
 	}
-	// One node fresh again, the other still silent: that one is unattested.
+	// One node fresh again, the other still silent: after the grace that
+	// lets the verifier republish everything, that one is unattested.
 	e.publish("i-a", trust.Healthy, 100, false)
 	e.round()
 	e.want("i-a", "")
+	e.want("i-b", "")
+	e.now = e.now.Add(2 * time.Minute)
+	e.publish("i-a", trust.Healthy, 100, false)
+	e.round()
 	e.want("i-b", "unattested:NoSchedule")
 }
 
@@ -461,4 +466,48 @@ func TestRepeatedErrorRecordedOnce(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("%d error events, want 1", n)
 	}
+}
+
+// Phase 7 S1: the verifier stops, and the nodes go stale one after another
+// (each was last published at a different second). None may be treated as a
+// silent node in between, and none when the verifier comes back and
+// republishes them one by one.
+func TestOutageNodesStaleOneByOne(t *testing.T) {
+	e := newEnv(t, "i-a", "i-b", "i-c")
+	start := e.now
+	for i, id := range []string{"i-a", "i-b", "i-c"} {
+		e.now = start.Add(time.Duration(i*25) * time.Second)
+		e.publish(id, trust.Healthy, 100, false)
+	}
+	e.round()
+	for s := 0; s <= 300; s += 5 { // the verifier is stopped for 5 minutes
+		e.now = start.Add(50*time.Second + time.Duration(s)*time.Second)
+		e.round()
+		for _, id := range []string{"i-a", "i-b", "i-c"} {
+			e.want(id, "")
+		}
+	}
+	if !e.c.outage {
+		t.Fatal("outage not seen")
+	}
+	// Back: republished 20 s apart; nobody gets a taint meanwhile.
+	for _, id := range []string{"i-a", "i-b", "i-c"} {
+		e.now = e.now.Add(20 * time.Second)
+		e.publish(id, trust.Healthy, 100, false)
+		e.round()
+		for _, x := range []string{"i-a", "i-b", "i-c"} {
+			e.want(x, "")
+		}
+	}
+	if e.c.outage {
+		t.Fatal("outage not over")
+	}
+	// Later, one node really goes silent while the others are fine.
+	for s := 0; s < 5; s++ {
+		e.now = e.now.Add(60 * time.Second)
+		e.publish("i-a", trust.Healthy, 100, false)
+		e.publish("i-b", trust.Healthy, 100, false)
+		e.round()
+	}
+	e.want("i-c", "unattested:NoSchedule")
 }
